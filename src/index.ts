@@ -1,0 +1,297 @@
+import type { Context, Events } from '@deepseek-ai/cordis';
+import { Service } from '@deepseek-ai/cordis';
+import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol';
+import type { Agent, AgentStatus } from '@deepseek-ai/dsh-agent';
+import type { AgentRegistry } from '@deepseek-ai/dsh-agent';
+import type { AssistantMessage } from '@deepseek-ai/dsh-llm';
+import { appendFileSync } from 'node:fs';
+import { shouldInject } from './decision.js';
+import { selectContent } from './picker.js';
+import { CachedSource, filterNews, ToutiaoSource } from './news.js';
+import type { Source } from './news.js';
+import { cardOf, createCardSource, installOverlay } from './inject.js';
+import type { OverlayHost } from './inject.js';
+import { createReminderStore } from './reminders.js';
+import type { ReminderStore } from './reminders.js';
+import { installSettings } from './settings.js';
+import type { SettingsHost } from './settings.js';
+import { DEFAULT_CONFIG } from './types.js';
+import type { ContentItem, GapFeedConfig, NewsItem } from './types.js';
+
+const HOUR_MS = 60 * 60 * 1000;
+const TAG = 'gap-feed';
+
+/** 实机验证用：绕过 Cordis logger（输出通道不可见），事件直接落盘（Task 14 后移除） */
+const EVENTS_LOG = '/tmp/gap-feed-events.log';
+function trace(msg: string): void {
+  try {
+    appendFileSync(EVENTS_LOG, `${Date.now()} ${msg}\n`);
+  } catch {
+    /* 写失败忽略，不影响主流程 */
+  }
+}
+
+/** agent/status 事件 payload（rc 阶段放宽 `this: Scoped<Agent>`，见下） */
+interface StatusPayload {
+  agent: unknown;
+  status: AgentStatus;
+}
+
+function contentKey(item: ContentItem): string {
+  return item.type === 'news' ? item.news.id : item.reminder.id;
+}
+
+// ---- 工具注册：gap_feed_reminder_add ----
+// dsh-tools 真实契约（0.1.0-rc.6 源码确认）：
+//   ToolSchema { name, description, parameters: JSON-Schema 对象 }
+//   ToolDefinition extends ToolSchema { output: { schema, render(args, value): ContentBlock[] }, execute(args, exec): Promise<unknown> }
+// `ctx.tools` 是 Cordis Service（服务名 "tools"），必须经 ctx.inject(['tools']) 声明后访问。
+
+/** 工具注册所需的最小 ctx 面 */
+interface ToolHost {
+  tools: { register(tool: GapFeedTool): () => void };
+}
+
+interface GapFeedTool {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  output: {
+    schema: Record<string, unknown>;
+    render(args: unknown, value: unknown): Array<{ type: 'text'; text: string }>;
+  };
+  execute(args: unknown): Promise<{ ok: boolean; message: string }>;
+}
+
+/** 工具入参 → 写入提醒 + 友好回执；解析失败返回错误字符串，绝不抛错（不阻塞对话） */
+function addReminderFromArgs(store: ReminderStore, args: unknown): string {
+  const a = (args ?? {}) as Record<string, unknown>;
+  const text = typeof a.text === 'string' ? a.text.trim() : '';
+  if (!text) return '提醒内容 text 不能为空';
+  const dueAt = a.dueAt;
+  if (dueAt !== undefined && (typeof dueAt !== 'number' || !Number.isFinite(dueAt))) {
+    return 'dueAt 必须是 unix 毫秒时间戳（数字）';
+  }
+  const reminder = store.add(text, dueAt as number | undefined);
+  return `已记录提醒「${reminder.text}」，触发时间 ${new Date(reminder.dueAt).toISOString()}`;
+}
+
+function registerReminderTool(host: ToolHost, store: ReminderStore): void {
+  host.tools.register({
+    name: 'gap_feed_reminder_add',
+    description: '记一条间隙提醒：text 为提醒内容，dueAt 为可选触发时间（unix 毫秒时间戳，缺省 1 小时后）。到点后会在对话思考间隙优先展示。',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: '提醒事项内容' },
+        dueAt: { type: 'number', description: '触发时间点，unix 毫秒；缺省当前时间 + 1 小时' },
+      },
+      required: ['text'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { ok: { type: 'boolean' }, message: { type: 'string' } },
+        required: ['ok', 'message'],
+      },
+      render(_args, value) {
+        const v = value as { message?: string } | null;
+        return [{ type: 'text', text: v?.message ?? '已记录提醒' }];
+      },
+    },
+    async execute(args) {
+      return { ok: true, message: addReminderFromArgs(store, args) };
+    },
+  });
+}
+
+/** host→client 通道：gap-feed Service 暴露当前卡片，client 经 /api/gap-feed.card RPC 读取
+ *  继承 TypertRemoteService 以携带 typertRemote binding（gateway 依赖它解析 namespace） */
+export class GapFeedService extends TypertRemoteService<{ card: () => CardViewData | null }> {
+  private cardData: CardViewData | null = null;
+
+  constructor(ctx: Context) {
+    super(ctx, 'gap-feed');
+  }
+
+  setCard(card: CardViewData | null): void {
+    this.cardData = card;
+  }
+
+  @Remote('card')
+  card(): CardViewData | null {
+    return this.cardData;
+  }
+}
+
+interface CardViewData {
+  title: string;
+  sub: string;
+  url: string | null;
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    gapFeed: GapFeedService;
+  }
+}
+
+/**
+ * 接入 dsh 运行时：监听 `agent/status`（running 启动定时器、idle 取消）与
+ * `agent/request`（辅助锚点 + waterfall 透传），定时器到点走
+ * decision → picker → inject 插入一条内容。
+ *
+ * 服务访问纪律（Cordis）：slots/settings/tools 都是 Cordis Service，
+ * 必须经 `ctx.inject([...], cb)` 声明后在回调 ctx 里访问，直接读 `ctx.slots`
+ * 会抛 "cannot get property without inject"。服务未挂载时回调不触发，静默跳过。
+ *
+ * @param ctx    - cordis 上下文（浏览器 fiber）
+ * @param config - 配置，默认 DEFAULT_CONFIG
+ * @param source - 内容源（测试注入口；默认头条热榜 + 30min TTL 缓存）
+ * @param store  - 提醒仓库（测试注入口；默认按 DSH_HOME 持久化）
+ */
+export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, source: Source = new CachedSource(new ToutiaoSource()), store: ReminderStore = createReminderStore()): void {
+  const log = ctx.logger(TAG);
+  const card = createCardSource();
+  ctx.plugin(GapFeedService);
+  let gapFeedSvc: GapFeedService | null = null;
+  ctx.inject(['gapFeed'], (gctx) => {
+    gapFeedSvc = gctx.gapFeed;
+  });
+
+  ctx.inject(['slots'], (sctx) => {
+    trace('slots service available, installing overlay');
+    installOverlay(sctx as unknown as OverlayHost, card);
+  });
+  ctx.inject(['tools'], (tctx) => {
+    trace('tools service available');
+    registerReminderTool(tctx as unknown as ToolHost, store);
+  });
+
+  // 运行时读最新配置（不固化 apply 入参）：settings 服务存在时注册 gap-feed 命名空间，
+  // scope.get()/watch() 把设置页改动即时灌进 live；裸 cordis 部署无 settings 服务则沿用入参。
+  const live: GapFeedConfig = { ...config };
+  ctx.inject(['settings'], (sctx) => {
+    installSettings((sctx as unknown as { settings: SettingsHost }).settings, {
+      config,
+      store,
+      onConfig: (next) => Object.assign(live, next),
+    });
+  });
+
+  let thinkStartAt: number | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastInjectedAt: number | null = null;
+  let recentInjections: number[] = [];
+  const seenKeys: string[] = [];
+  /** 当前 running 的 agent（从 agents 注册表查），用于往它的 session 追加对话流消息 */
+  let agentsRegistry: AgentRegistry | null = null;
+  ctx.inject(['agents'], (actx) => {
+    agentsRegistry = actx.agents as AgentRegistry;
+    trace('agents service available');
+  });
+
+  const runningAgent = (): Agent | null => {
+    try {
+      return agentsRegistry?.list().find((a) => a.status === 'running') ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  /** 对话流打出来：往 agent 的 session 追加一条 assistant 消息（surface append，ui 自动渲染）
+   *  持久化校验要求 message.source 是完整 model source（kind/provider/model），
+   *  从该 session 最近一条真实 assistant 消息继承（伪造会被 SessionPersistence 拒绝）。 */
+  const appendToStream = (agent: Agent, text: string): void => {
+    try {
+      const events = agent.session.events;
+      let source: { kind: string; provider?: string; model?: string } = { kind: 'model', provider: 'gap-feed', model: 'gap-feed' };
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i];
+        const s = (e as { type?: string; data?: { message?: { source?: { kind?: string; provider?: string; model?: string } } } }).data?.message?.source;
+        if (s?.kind === 'model' && s.provider && s.model) {
+          source = { kind: 'model', provider: s.provider, model: s.model };
+          break;
+        }
+      }
+      agent.session.append('assistant/message', {
+        turn: 0,
+        step: 0,
+        message: {
+          id: 'gap-feed-' + Date.now(),
+          role: 'assistant',
+          content: [{ type: 'text', text }],
+          source,
+        },
+      } as never, { surfaceOp: 'append', sourceEventSeqs: [] } as never);
+      trace(`append ok session=${agent.session.id} src=${source.provider}/${source.model}`);
+    } catch (e) {
+      trace(`append FAILED: ${String(e)}`);
+      log.warn('[%s] append to stream failed %o', TAG, e);
+    }
+  };
+
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const injectContent = async () => {
+    const startedAt = thinkStartAt;
+    if (startedAt === null) return;
+    const now = Date.now();
+    const thinkSeconds = (now - startedAt) / 1000;
+    trace(`inject check think=${Math.round(thinkSeconds)}s`);
+    if (!shouldInject({ now, thinkSeconds, lastInjectedAt, recentInjections, config: live })) return;
+    let news: NewsItem[] = [];
+    try {
+      news = await source.fetch();
+    } catch {
+      news = []; // 内容源挂了静默降级，不阻塞对话
+    }
+    trace(`inject fetch got ${news.length} news`);
+    if (thinkStartAt !== startedAt) return; // 取内容期间已 idle，放弃本次
+    const item = selectContent({ reminders: store.list(), news: filterNews(news, live), now, seenKeys, config: live });
+    if (!item) return;
+    trace(`inject item ${item.type}`);
+    const cardView = cardOf(item);
+    card.show(item);
+    gapFeedSvc?.setCard(cardView);
+    lastInjectedAt = now;
+    recentInjections = [now, ...recentInjections].filter((t) => t >= now - HOUR_MS);
+    seenKeys.push(contentKey(item));
+    log.info('[%s] inject %s', TAG, contentKey(item));
+    // 对话流打出来：以 assistant 消息追加进会话流（surface append，UI 自动渲染）
+    const agent = runningAgent();
+    if (agent) {
+      const link = cardView.url ? `\n🔗 ${cardView.url}` : '';
+      appendToStream(agent, `📌 [gap-feed] ${cardView.title}\n${cardView.sub}${link}`);
+    }
+  };
+
+  // `agent/status` 是 emit 事件；payload 只读 `status`。注册表查 running agent 追加消息。
+  ctx.on('agent/status', ((payload: StatusPayload) => {
+    trace(`status=${payload.status}`);
+    if (payload.status === 'running') {
+      thinkStartAt = Date.now();
+      trace(`running start=${thinkStartAt}`);
+      clearTimer();
+      timer = setTimeout(() => void injectContent(), live.minThinkSeconds * 1000);
+    } else {
+      trace(`idle at=${Date.now()}`);
+      clearTimer();
+      thinkStartAt = null;
+    }
+  }) as unknown as Events['agent/status']);
+
+  // `agent/request` 是 waterfall：必须透传 next() 且不吞下游抛错。
+  ctx.on('agent/request', ((_payload: unknown, next: () => unknown) => {
+    log.debug('[%s] request %d', TAG, Date.now());
+    return next();
+  }) as unknown as Events['agent/request']);
+
+  // 预热新闻缓存（失败静默，不产生未处理 rejection）
+  void source.fetch().catch(() => {});
+}
