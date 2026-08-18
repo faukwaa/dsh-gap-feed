@@ -1,0 +1,300 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Context } from '@deepseek-ai/cordis';
+import { apply } from '../src/index';
+import { ReminderStore } from '../src/reminders';
+import { DEFAULT_CONFIG } from '../src/types';
+import type { NewsItem } from '../src/types';
+import type { Source } from '../src/news';
+import { makeFakeSettings } from './fake-settings';
+import type { FakeSettings } from './fake-settings';
+
+const BASE = 1_700_000_000_000;
+
+interface Listener {
+  name: string;
+  fn: (...args: any[]) => any;
+}
+
+interface RegisterRecord {
+  options: { name: string; id: string; order?: number; inject?: () => { hooks: Record<string, { getSnapshot(): unknown }> } };
+  component: unknown;
+}
+
+interface ToolRecord {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  output: { schema: Record<string, unknown>; render(args: unknown, value: unknown): unknown };
+  execute(args: Record<string, unknown>): Promise<{ ok: boolean; message: string }>;
+}
+
+function makeContext() {
+  const listeners: Listener[] = [];
+  const registers: RegisterRecord[] = [];
+  const tools: ToolRecord[] = [];
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  const settings = makeFakeSettings();
+  const slots = {
+    inject(_key: string, callback: () => unknown) {
+      // 模拟声明已上账本：同步执行注册回调（真实运行时也走同一条同步路径）
+      return callback() as () => void;
+    },
+    register(options: RegisterRecord['options'], component: unknown) {
+      registers.push({ options, component });
+      return () => {};
+    },
+  };
+  const services = {
+    slots,
+    settings: settings.host,
+    tools: {
+      register(tool: ToolRecord) {
+        tools.push(tool);
+        return () => {};
+      },
+    },
+  };
+  const base = {
+    on(name: string, listener: (...args: any[]) => any) {
+      listeners.push({ name, fn: listener });
+      return () => true;
+    },
+    plugin: vi.fn(() => ({})),
+    gapFeed: { setCard: vi.fn(), card: vi.fn(() => null) },
+    inject(keys: string[], cb: (sub: Record<string, unknown>) => void) {
+      // Cordis 注入语义：回调收到含真实服务的子 ctx，同步执行（服务已挂载场景）
+      const sub: Record<string, unknown> = {};
+      for (const k of keys) {
+        if (k in services) sub[k] = (services as Record<string, unknown>)[k];
+      }
+      cb(sub);
+      return () => {};
+    },
+    logger: () => logger,
+  } as unknown as Record<string, unknown>;
+  const ctx = { ...base, ...services } as unknown as Context;
+  return { ctx, listeners, registers, tools, logger, settings };
+}
+
+function listenerOf(listeners: Listener[], name: string) {
+  const found = listeners.find((l) => l.name === name);
+  if (!found) throw new Error(`未监听事件 ${name}`);
+  return found.fn;
+}
+
+function newsItem(over: Partial<NewsItem> = {}): NewsItem {
+  return { id: 'n1', title: '标题', hot: '100', url: 'https://example.com/1', ...over };
+}
+
+function fakeSource(items: NewsItem[]): Source {
+  return { fetch: vi.fn(async () => items) };
+}
+
+/** 纯内存空仓库：契约测试不碰文件系统 */
+function emptyStore(): ReminderStore {
+  return new ReminderStore();
+}
+
+function toolOf(tools: ToolRecord[], name: string): ToolRecord {
+  const found = tools.find((t) => t.name === name);
+  if (!found) throw new Error(`未注册工具 ${name}`);
+  return found;
+}
+
+/** 读 register 捕获的卡片源快照（= 注入通道当前展示的内容） */
+function snapshotOf(registers: RegisterRecord[]): unknown {
+  const record = registers[0];
+  const injected = record.options.inject!();
+  return injected.hooks.card.getSnapshot();
+}
+
+describe('apply 接线契约', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(BASE);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('启动即注册 shell.overlay 条目（list slot、唯一 id）', () => {
+    const { ctx, registers } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    expect(registers).toHaveLength(1);
+    expect(registers[0].options.name).toBe('shell.overlay');
+    expect(registers[0].options.id).toBe('gap-feed-card');
+  });
+
+  it('running 后达到 minThinkSeconds 触发注入', async () => {
+    const { ctx, listeners, registers } = makeContext();
+    const news = newsItem();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore());
+
+    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toEqual({ type: 'news', news });
+  });
+
+  it('idle 取消定时器，不注入', async () => {
+    const { ctx, listeners, registers } = makeContext();
+    const source = fakeSource([newsItem()]);
+    apply(ctx, DEFAULT_CONFIG, source, emptyStore());
+
+    const onStatus = listenerOf(listeners, 'agent/status');
+    onStatus({ agent: {}, status: 'running' });
+    onStatus({ agent: {}, status: 'idle' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toBeNull();
+    expect(source.fetch).toHaveBeenCalledTimes(1); // 仅 apply 启动预热一次，trigger 未触发
+  });
+
+  it('cooldown 内二次 running 不重复注入', async () => {
+    const { ctx, listeners, registers } = makeContext();
+    const source = fakeSource([newsItem()]);
+    apply(ctx, DEFAULT_CONFIG, source, emptyStore());
+
+    const onStatus = listenerOf(listeners, 'agent/status');
+    onStatus({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem() });
+
+    onStatus({ agent: {}, status: 'idle' });
+    onStatus({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(source.fetch).toHaveBeenCalledTimes(2); // 预热 1 次 + 首次注入 1 次；二次被 cooldown 拦截，未再取内容
+  });
+
+  it('agent/request 透传 next() 且透传返回值', async () => {
+    const { ctx, listeners } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+
+    const onRequest = listenerOf(listeners, 'agent/request');
+    const seed = { provider: 'x' };
+    const next = vi.fn(async () => seed);
+    await expect(onRequest({}, next)).resolves.toBe(seed);
+    expect(next).toHaveBeenCalledTimes(1);
+  });
+
+  it('agent/request 下游抛错原样上抛', async () => {
+    const { ctx, listeners } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+
+    const onRequest = listenerOf(listeners, 'agent/request');
+    const boom = new Error('downstream');
+    const next = vi.fn(async () => {
+      throw boom;
+    });
+    await expect(onRequest({}, next)).rejects.toBe(boom);
+  });
+
+  it('注册 gap_feed_reminder_add 工具', () => {
+    const { ctx, tools } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    expect(tools.map((t) => t.name)).toContain('gap_feed_reminder_add');
+  });
+
+  it('工具回调写入 reminders 列表', async () => {
+    const { ctx, tools } = makeContext();
+    const store = emptyStore();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    const result = await toolOf(tools, 'gap_feed_reminder_add').execute({ text: '18:00 开会', dueAt: BASE + 1000 });
+    expect(store.list()).toHaveLength(1);
+    expect(store.list()[0]).toMatchObject({ text: '18:00 开会', dueAt: BASE + 1000, done: false, enabled: true });
+    expect(result.message).toContain('已记录');
+  });
+
+  it('工具坏输入返回错误字符串、不崩溃、不写入', async () => {
+    const { ctx, tools } = makeContext();
+    const store = emptyStore();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    const tool = toolOf(tools, 'gap_feed_reminder_add');
+    expect((await tool.execute({})).message).toMatch(/不能为空/);
+    expect((await tool.execute({ text: 'x', dueAt: 'bad' })).message).toMatch(/unix 毫秒/);
+    expect((await tool.execute({ text: 'x', dueAt: Number.NaN })).message).toMatch(/unix 毫秒/);
+    expect(store.list()).toEqual([]);
+  });
+
+  it('到点提醒优先于新闻注入', async () => {
+    const { ctx, listeners, registers } = makeContext();
+    const store = emptyStore();
+    store.add('到点提醒', BASE - 1000);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), store);
+
+    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toEqual({ type: 'reminder', reminder: store.list()[0] });
+  });
+});
+
+describe('apply 设置页接线（Task 13：配置改动即时生效）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.setSystemTime(BASE);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('设置页加黑名单词后，命中新闻不再注入', async () => {
+    const { ctx, listeners, registers, settings } = makeContext();
+    const news = newsItem({ title: '股市大涨' });
+    apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore());
+
+    settings.set({ blacklist: ['股市'] });
+
+    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toBeNull();
+  });
+
+  it('设置页关总开关后不再注入', async () => {
+    const { ctx, listeners, registers, settings } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore());
+
+    settings.set({ enabled: false });
+
+    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toBeNull();
+  });
+
+  it('设置页改小 cooldown 后，原冷却期内可再次注入', async () => {
+    const { ctx, listeners, registers, settings } = makeContext();
+    const source = fakeSource([newsItem({ id: 'n1' }), newsItem({ id: 'n2', title: '第二条' })]);
+    apply(ctx, DEFAULT_CONFIG, source, emptyStore());
+
+    const onStatus = listenerOf(listeners, 'agent/status');
+    onStatus({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem({ id: 'n1' }) });
+
+    settings.set({ cooldownMinutes: 1 });
+    onStatus({ agent: {}, status: 'idle' });
+
+    // 距上次注入 2 分钟：默认 cooldown 15min 会拦，改成 1min 后放行
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    onStatus({ agent: {}, status: 'running' });
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem({ id: 'n2', title: '第二条' }) });
+  });
+
+  it('对话建提醒与设置页共享同一 store（工具写入后设置值同步）', () => {
+    const { ctx, tools, settings } = makeContext();
+    const store = emptyStore();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+
+    toolOf(tools, 'gap_feed_reminder_add').execute({ text: '18:00 开会', dueAt: BASE + 1000 });
+
+    expect(settings.value.reminders).toHaveLength(1);
+    expect(settings.value.reminders![0]).toMatchObject({ text: '18:00 开会', dueAt: BASE + 1000 });
+  });
+});
