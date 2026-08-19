@@ -25,6 +25,7 @@ function toNewsItem(raw: BoardItem): NewsItem | null {
     title,
     hot: String(raw.HotValue ?? ''),
     url: raw.Url ?? '',
+    source: 'toutiao',
   };
 }
 
@@ -49,12 +50,102 @@ export class ToutiaoSource implements Source {
       const res = await fetch(TOUTIAO_URL, { signal: controller.signal });
       if (!res.ok) return [];
       const body = (await res.json()) as { data?: BoardItem[] };
-      return (body.data ?? []).map(toNewsItem).filter((i): i is NewsItem => i !== null);
+      return (body.data ?? [])
+        .map(toNewsItem)
+        .filter((i): i is NewsItem => i !== null)
+        .map((i) => ({ ...i, source: 'toutiao' }));
     } catch {
       return [];
     } finally {
       clearTimeout(timer);
     }
+  }
+}
+
+/** GitHub 本周热门仓库源（search API，CORS 开放免 token，per_page=10） */
+export class GitHubSource implements Source {
+  constructor(private readonly timeoutMs: number = FETCH_TIMEOUT_MS) {}
+
+  async fetch(): Promise<NewsItem[]> {
+    const since = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+    const url = `https://api.github.com/search/repositories?q=created:%3E${since}&sort=stars&order=desc&per_page=10`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: { Accept: 'application/vnd.github+json' },
+      });
+      if (!res.ok) return [];
+      const body = (await res.json()) as {
+        items?: { full_name?: string; stargazers_count?: number; description?: string | null; html_url?: string }[];
+      };
+      return (body.items ?? [])
+        .map((r) => ({
+          id: r.html_url ?? r.full_name ?? '',
+          title: r.full_name ?? '',
+          hot: String(r.stargazers_count ?? 0),
+          url: r.html_url ?? '',
+          description: r.description ?? '',
+          source: 'github',
+        }))
+        .filter((i) => i.title !== '');
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** B站全站热榜源（ranking/v2，免登录但需 buvid3 cookie + Referer，见 zh-last30days 验证） */
+export class BiliBiliSource implements Source {
+  constructor(
+    private readonly timeoutMs: number = FETCH_TIMEOUT_MS,
+    private readonly buvid3: string = 'HermesJCC123',
+  ) {}
+
+  async fetch(): Promise<NewsItem[]> {
+    const url = 'https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': UA,
+          Referer: 'https://www.bilibili.com/',
+          Cookie: `buvid3=${this.buvid3}`,
+        },
+      });
+      if (!res.ok) return [];
+      const body = (await res.json()) as {
+        data?: { list?: { bvid?: string; title?: string; stat?: { view?: number } }[] };
+      };
+      return (body.data?.list ?? [])
+        .map((v) => ({
+          id: v.bvid ?? '',
+          title: (v.title ?? '').replace(/<[^>]+>/g, ''),
+          hot: v.stat?.view ? `播放 ${v.stat.view}` : '',
+          url: v.bvid ? `https://www.bilibili.com/video/${v.bvid}` : '',
+          source: 'bilibili',
+        }))
+        .filter((i) => i.id !== '');
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** 组合源：并发抓取所有子源并合并（单源失败不影响其他） */
+export class MultiSource implements Source {
+  constructor(private readonly sources: Source[]) {}
+
+  async fetch(): Promise<NewsItem[]> {
+    const settled = await Promise.allSettled(this.sources.map((s) => s.fetch()));
+    return settled.flatMap((r) => (r.status === 'fulfilled' ? r.value : []));
   }
 }
 

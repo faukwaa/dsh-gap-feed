@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CachedSource, filterNews, ToutiaoSource } from '../src/news';
+import { BiliBiliSource, CachedSource, filterNews, GitHubSource, MultiSource, ToutiaoSource } from '../src/news';
 import type { Source } from '../src/news';
 import { DEFAULT_CONFIG } from '../src/types';
 import type { NewsItem } from '../src/types';
@@ -20,7 +20,7 @@ afterEach(() => {
 });
 
 function item(over: Partial<NewsItem> = {}): NewsItem {
-  return { id: 'n1', title: '标题', hot: '1', url: 'https://example.com/n1', ...over };
+  return { id: 'n1', title: '标题', hot: '1', url: 'https://example.com/n1', source: 'toutiao', ...over };
 }
 
 describe('ToutiaoSource', () => {
@@ -28,8 +28,8 @@ describe('ToutiaoSource', () => {
     fetchMock.mockResolvedValueOnce({ ok: true, json: async () => board });
     const source = new ToutiaoSource();
     await expect(source.fetch()).resolves.toEqual([
-      { id: 'https://example.com/1', title: '第一条新闻', hot: '1000000', url: 'https://example.com/1' },
-      { id: 'https://example.com/2', title: '第二条新闻', hot: '500000', url: 'https://example.com/2' },
+      { id: 'https://example.com/1', title: '第一条新闻', hot: '1000000', url: 'https://example.com/1', source: 'toutiao' },
+      { id: 'https://example.com/2', title: '第二条新闻', hot: '500000', url: 'https://example.com/2', source: 'toutiao' },
     ]);
   });
 
@@ -87,5 +87,44 @@ describe('CachedSource', () => {
     now += 30 * 60_000 + 1;
     await source.fetch();
     expect(inner.fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('GitHubSource', () => {
+  it('解析仓库为 NewsItem（full_name/stars/url）', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        items: [{ full_name: 'a/b', stargazers_count: 123, html_url: 'https://github.com/a/b' }],
+      }),
+    });
+    const items = await new GitHubSource().fetch();
+    expect(items[0]).toMatchObject({ title: 'a/b', hot: '123', url: 'https://github.com/a/b', source: 'github' });
+  });
+
+  it('HTTP 非 2xx 返回 []', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false });
+    await expect(new GitHubSource().fetch()).resolves.toEqual([]);
+  });
+});
+
+describe('BiliBiliSource', () => {
+  it('解析视频为 NewsItem（bvid/title/url）', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ data: { list: [{ bvid: 'BV1xx', title: '视频标题<b>富文本</b>', stat: { view: 999 } }] } }),
+    });
+    const items = await new BiliBiliSource().fetch();
+    expect(items[0]).toMatchObject({ title: '视频标题富文本', hot: '播放 999', url: 'https://www.bilibili.com/video/BV1xx', source: 'bilibili' });
+  });
+});
+
+describe('MultiSource', () => {
+  it('合并多源结果，单源失败不影响其他', async () => {
+    const ok = { fetch: vi.fn(async () => [{ id: 'a', title: 'A', hot: '1', url: 'u', source: 'github' }]) };
+    const bad = { fetch: vi.fn(async () => { throw new Error('boom'); }) };
+    await expect(new MultiSource([bad, ok]).fetch()).resolves.toEqual([
+      { id: 'a', title: 'A', hot: '1', url: 'u', source: 'github' },
+    ]);
   });
 });

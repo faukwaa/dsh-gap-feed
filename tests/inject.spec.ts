@@ -3,12 +3,12 @@ import { cardOf, createCardSource, installOverlay } from '../src/inject';
 import type { OverlayHost } from '../src/inject';
 import type { NewsItem, Reminder } from '../src/types';
 
-const news: NewsItem = { id: 'n1', title: '新闻标题', hot: '100', url: 'https://example.com/1' };
+const news: NewsItem = { id: 'n1', title: '新闻标题', hot: '100', url: 'https://example.com/1', source: 'toutiao' };
 const reminder: Reminder = { id: 'r1', text: '开会', dueAt: 1_700_000_000_000, done: false, enabled: true, createdAt: 0 };
 
 describe('cardOf', () => {
   it('news 渲染为标题 + 热度副行 + 链接', () => {
-    expect(cardOf({ type: 'news', news })).toEqual({ title: '新闻标题', sub: '热度 100', url: 'https://example.com/1' });
+    expect(cardOf({ type: 'news', news })).toEqual({ title: '新闻标题', sub: '头条热榜 · 🔥 100', url: 'https://example.com/1' });
   });
 
   it('news 无 url 时链接为空', () => {

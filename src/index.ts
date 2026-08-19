@@ -7,7 +7,7 @@ import type { AssistantMessage } from '@deepseek-ai/dsh-llm';
 import { appendFileSync } from 'node:fs';
 import { shouldInject } from './decision.js';
 import { selectContent } from './picker.js';
-import { CachedSource, filterNews, ToutiaoSource } from './news.js';
+import { BiliBiliSource, CachedSource, filterNews, GitHubSource, MultiSource, ToutiaoSource } from './news.js';
 import type { Source } from './news.js';
 import { cardOf, createCardSource, installOverlay } from './inject.js';
 import type { OverlayHost } from './inject.js';
@@ -150,7 +150,13 @@ declare module '@deepseek-ai/cordis' {
  * @param source - 内容源（测试注入口；默认头条热榜 + 30min TTL 缓存）
  * @param store  - 提醒仓库（测试注入口；默认按 DSH_HOME 持久化）
  */
-export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, source: Source = new CachedSource(new ToutiaoSource()), store: ReminderStore = createReminderStore()): void {
+/** 模块级 apply 去重：dsh 可能对同一 bundle 多次 apply（实测 tools/agents 注入出现两次），
+ *  按 ctx 去重——同一上下文只初始化一次，不同 ctx（测试/多 fiber）各自生效 */
+const appliedCtxs = new WeakSet<Context>();
+
+export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, source: Source = new CachedSource(new MultiSource([new ToutiaoSource(), new GitHubSource(), new BiliBiliSource()])), store: ReminderStore = createReminderStore()): void {
+  if (appliedCtxs.has(ctx)) return;
+  appliedCtxs.add(ctx);
   const log = ctx.logger(TAG);
   const card = createCardSource();
   ctx.plugin(GapFeedService);
@@ -270,27 +276,32 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
       const md = [
         '> 📌 **热点速递**',
         `> ${cardView.title}`,
-        cardView.sub ? `> 🔥 ${cardView.sub}` : '',
+        cardView.sub ? `> ${cardView.sub}` : '',
         cardView.url ? `> [查看详情](${cardView.url})` : '',
       ].filter((l) => l !== '').join('\n');
       appendToStream(agent, md);
     }
   };
 
-  // `agent/status` 是 emit 事件；payload 只读 `status`。注册表查 running agent 追加消息。
-  ctx.on('agent/status', ((payload: StatusPayload) => {
-    trace(`status=${payload.status}`);
-    if (payload.status === 'running') {
-      thinkStartAt = Date.now();
-      trace(`running start=${thinkStartAt}`);
-      clearTimer();
-      timer = setTimeout(() => void injectContent(), live.minThinkSeconds * 1000);
-    } else {
-      trace(`idle at=${Date.now()}`);
-      clearTimer();
-      thinkStartAt = null;
-    }
-  }) as unknown as Events['agent/status']);
+  // 轮询 agents 注册表检测思考状态（不依赖事件时序——插件 apply 可能晚于首个
+  // running 事件，轮询对持续状态鲁棒；idle 清理定时器；ctx 销毁时随 effect 清理）
+  ctx.effect(() => {
+    const pollTimer = setInterval(() => {
+      const agent = runningAgent();
+      if (agent) {
+        if (thinkStartAt === null) {
+          thinkStartAt = Date.now();
+          trace(`poll running start=${thinkStartAt}`);
+          clearTimer();
+          timer = setTimeout(() => void injectContent(), live.minThinkSeconds * 1000);
+        }
+      } else {
+        clearTimer();
+        thinkStartAt = null;
+      }
+    }, 3000);
+    return () => clearInterval(pollTimer);
+  });
 
   // `agent/request` 是 waterfall：必须透传 next() 且不吞下游抛错。
   ctx.on('agent/request', ((_payload: unknown, next: () => unknown) => {

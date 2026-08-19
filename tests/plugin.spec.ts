@@ -44,6 +44,7 @@ function makeContext() {
       return () => {};
     },
   };
+  const agents = { running: false, session: null as unknown };
   const services = {
     slots,
     settings: settings.host,
@@ -53,6 +54,9 @@ function makeContext() {
         return () => {};
       },
     },
+    agents: {
+      list: () => (agents.running ? [{ status: 'running', session: agents.session }] : []),
+    },
   };
   const base = {
     on(name: string, listener: (...args: any[]) => any) {
@@ -60,6 +64,11 @@ function makeContext() {
       return () => true;
     },
     plugin: vi.fn(() => ({})),
+    effect: (fn: () => unknown) => {
+      const result = fn();
+      // 同步执行并返回 disposer（测试环境模拟 Cordis effect 语义）
+      return typeof result === 'function' ? result : () => true;
+    },
     gapFeed: { setCard: vi.fn(), card: vi.fn(() => null) },
     inject(keys: string[], cb: (sub: Record<string, unknown>) => void) {
       // Cordis 注入语义：回调收到含真实服务的子 ctx，同步执行（服务已挂载场景）
@@ -73,7 +82,7 @@ function makeContext() {
     logger: () => logger,
   } as unknown as Record<string, unknown>;
   const ctx = { ...base, ...services } as unknown as Context;
-  return { ctx, listeners, registers, tools, logger, settings };
+  return { ctx, listeners, registers, tools, logger, settings, agents };
 }
 
 function listenerOf(listeners: Listener[], name: string) {
@@ -83,7 +92,7 @@ function listenerOf(listeners: Listener[], name: string) {
 }
 
 function newsItem(over: Partial<NewsItem> = {}): NewsItem {
-  return { id: 'n1', title: '标题', hot: '100', url: 'https://example.com/1', ...over };
+  return { id: 'n1', title: '标题', hot: '100', url: 'https://example.com/1', source: 'toutiao', ...over };
 }
 
 function fakeSource(items: NewsItem[]): Source {
@@ -110,7 +119,7 @@ function snapshotOf(registers: RegisterRecord[]): unknown {
 
 describe('apply 接线契约', () => {
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     vi.setSystemTime(BASE);
   });
 
@@ -127,24 +136,25 @@ describe('apply 接线契约', () => {
   });
 
   it('running 后达到 minThinkSeconds 触发注入', async () => {
-    const { ctx, listeners, registers } = makeContext();
+    const { ctx, agents, listeners, registers } = makeContext();
     const news = newsItem();
     apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore());
 
-    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(snapshotOf(registers)).toEqual({ type: 'news', news });
   });
 
   it('idle 取消定时器，不注入', async () => {
-    const { ctx, listeners, registers } = makeContext();
+    const { ctx, agents, listeners, registers } = makeContext();
     const source = fakeSource([newsItem()]);
     apply(ctx, DEFAULT_CONFIG, source, emptyStore());
 
-    const onStatus = listenerOf(listeners, 'agent/status');
-    onStatus({ agent: {}, status: 'running' });
-    onStatus({ agent: {}, status: 'idle' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
+    agents.running = false;
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(snapshotOf(registers)).toBeNull();
@@ -152,17 +162,18 @@ describe('apply 接线契约', () => {
   });
 
   it('cooldown 内二次 running 不重复注入', async () => {
-    const { ctx, listeners, registers } = makeContext();
+    const { ctx, agents, listeners, registers } = makeContext();
     const source = fakeSource([newsItem()]);
     apply(ctx, DEFAULT_CONFIG, source, emptyStore());
 
-    const onStatus = listenerOf(listeners, 'agent/status');
-    onStatus({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem() });
 
-    onStatus({ agent: {}, status: 'idle' });
-    onStatus({ agent: {}, status: 'running' });
+    agents.running = false;
+    await vi.advanceTimersByTimeAsync(3_000);
+    agents.running = true;
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(source.fetch).toHaveBeenCalledTimes(2); // 预热 1 次 + 首次注入 1 次；二次被 cooldown 拦截，未再取内容
@@ -219,12 +230,13 @@ describe('apply 接线契约', () => {
   });
 
   it('到点提醒优先于新闻注入', async () => {
-    const { ctx, listeners, registers } = makeContext();
+    const { ctx, agents, listeners, registers } = makeContext();
     const store = emptyStore();
     store.add('到点提醒', BASE - 1000);
     apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), store);
 
-    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(snapshotOf(registers)).toEqual({ type: 'reminder', reminder: store.list()[0] });
@@ -233,7 +245,7 @@ describe('apply 接线契约', () => {
 
 describe('apply 设置页接线（Task 13：配置改动即时生效）', () => {
   beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     vi.setSystemTime(BASE);
   });
 
@@ -242,46 +254,50 @@ describe('apply 设置页接线（Task 13：配置改动即时生效）', () => 
   });
 
   it('设置页加黑名单词后，命中新闻不再注入', async () => {
-    const { ctx, listeners, registers, settings } = makeContext();
+    const { ctx, agents, listeners, registers, settings } = makeContext();
     const news = newsItem({ title: '股市大涨' });
     apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore());
 
     settings.set({ blacklist: ['股市'] });
 
-    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(snapshotOf(registers)).toBeNull();
   });
 
   it('设置页关总开关后不再注入', async () => {
-    const { ctx, listeners, registers, settings } = makeContext();
+    const { ctx, agents, listeners, registers, settings } = makeContext();
     apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore());
 
     settings.set({ enabled: false });
 
-    listenerOf(listeners, 'agent/status')({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(snapshotOf(registers)).toBeNull();
   });
 
   it('设置页改小 cooldown 后，原冷却期内可再次注入', async () => {
-    const { ctx, listeners, registers, settings } = makeContext();
+    const { ctx, agents, listeners, registers, settings } = makeContext();
     const source = fakeSource([newsItem({ id: 'n1' }), newsItem({ id: 'n2', title: '第二条' })]);
     apply(ctx, DEFAULT_CONFIG, source, emptyStore());
 
-    const onStatus = listenerOf(listeners, 'agent/status');
-    onStatus({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
     expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem({ id: 'n1' }) });
 
     settings.set({ cooldownMinutes: 1 });
-    onStatus({ agent: {}, status: 'idle' });
+    agents.running = false;
+    await vi.advanceTimersByTimeAsync(3_000);
 
     // 距上次注入 2 分钟：默认 cooldown 15min 会拦，改成 1min 后放行
     await vi.advanceTimersByTimeAsync(2 * 60_000);
-    onStatus({ agent: {}, status: 'running' });
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
     await vi.advanceTimersByTimeAsync(20_000);
 
     expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem({ id: 'n2', title: '第二条' }) });

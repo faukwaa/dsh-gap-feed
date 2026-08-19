@@ -14,6 +14,8 @@ export interface NewsItem {
   hot: string;
   url: string;
   category?: string;
+  /** 来源标签：toutiao | github | bilibili */
+  source: string;
 }
 
 export interface Reminder {

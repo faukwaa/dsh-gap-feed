@@ -1,0 +1,4 @@
+# dsh bundle patch: 把 gap-feed 插件插入 profile 的 layer stack
+- insert:
+    - id: gap-feed
+      name: 'dsh-gap-feed'

@@ -10,7 +10,7 @@ function reminder(over: Partial<Reminder> = {}): Reminder {
 }
 
 function news(over: Partial<NewsItem> = {}): NewsItem {
-  return { id: 'n1', title: '新闻', hot: '1', url: 'https://example.com/n1', ...over };
+  return { id: 'n1', title: '新闻', hot: '1', url: 'https://example.com/n1', source: 'toutiao', ...over };
 }
 
 describe('selectContent', () => {

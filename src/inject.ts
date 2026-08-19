@@ -23,8 +23,15 @@ export function cardOf(item: ContentItem): CardView {
   return item.type === 'news' ? newsCard(item.news) : reminderCard(item.reminder);
 }
 
+const SOURCE_LABEL: Record<string, string> = {
+  toutiao: '头条热榜',
+  github: 'GitHub 热门',
+  bilibili: 'B站热榜',
+};
+
 function newsCard(news: NewsItem): CardView {
-  return { title: news.title, sub: `热度 ${news.hot}`, url: news.url || null };
+  const label = SOURCE_LABEL[news.source] ?? news.source;
+  return { title: news.title, sub: `${label} · 🔥 ${news.hot}`, url: news.url || null };
 }
 
 function reminderCard(reminder: Reminder): CardView {
