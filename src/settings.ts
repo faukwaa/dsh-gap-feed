@@ -1,4 +1,5 @@
 import z from '@deepseek-ai/schemastery';
+import { appendFileSync } from 'node:fs';
 import type { ReminderStore } from './reminders.js';
 import { DEFAULT_CONFIG } from './types.js';
 import type { GapFeedConfig, Reminder } from './types.js';
@@ -111,12 +112,24 @@ export function installSettings(
   host: SettingsHost,
   opts: { config: GapFeedConfig; store: ReminderStore; onConfig: (cfg: GapFeedConfig) => void },
 ): () => void {
-  const scope = host.register<GapFeedSettings>(GAP_FEED_NS, ConfigSchema, { applies: 'live' });
-  opts.onConfig(normalizeConfig(scope.get(), opts.config));
-  const offConfig = scope.watch((next) => opts.onConfig(normalizeConfig(next, opts.config)));
-  const offReminders = syncReminders(scope, opts.store);
-  return () => {
-    offConfig();
-    offReminders();
-  };
+  try {
+    const scope = host.register<GapFeedSettings>(GAP_FEED_NS, ConfigSchema, { applies: 'live' });
+    appendFileSync('/tmp/gap-feed-events.log', `${Date.now()} settings register ok\n`);
+    try {
+      const desc = (host as unknown as { describe?: () => { ns: string }[] }).describe?.() ?? [];
+      appendFileSync('/tmp/gap-feed-events.log', `${Date.now()} register 后 describe: ${desc.map((d) => d.ns).join(',')}\n`);
+    } catch (e) {
+      appendFileSync('/tmp/gap-feed-events.log', `${Date.now()} describe 探测失败: ${String(e)}\n`);
+    }
+    opts.onConfig(normalizeConfig(scope.get(), opts.config));
+    const offConfig = scope.watch((next) => opts.onConfig(normalizeConfig(next, opts.config)));
+    const offReminders = syncReminders(scope, opts.store);
+    return () => {
+      offConfig();
+      offReminders();
+    };
+  } catch (e) {
+    appendFileSync('/tmp/gap-feed-events.log', `${Date.now()} settings register FAILED: ${String(e)}\n`);
+    return () => {};
+  }
 }

@@ -10,6 +10,7 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./client": "./client/gap-feed-client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -19,7 +20,8 @@
     "README.md",
     "README.zh.md",
     "LICENSE",
-    "assets"
+    "assets",
+    "client"
   ],
   "keywords": [
     "dsh",
@@ -32,13 +34,22 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
+      "platform": "web",
+      "immediately": true
     }
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && mkdir -p dist && cp client/gap-feed-client.js dist/client.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "build:client": "mkdir -p dist && cp client/gap-feed-client.js dist/client.js"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",

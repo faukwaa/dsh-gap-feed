@@ -157,6 +157,10 @@ const appliedCtxs = new WeakSet<Context>();
 export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, source: Source = new CachedSource(new MultiSource([new ToutiaoSource(), new GitHubSource(), new BiliBiliSource()])), store: ReminderStore = createReminderStore()): void {
   if (appliedCtxs.has(ctx)) return;
   appliedCtxs.add(ctx);
+  try {
+    const scopeInfo = (ctx as unknown as { scope?: { name?: string } }).scope?.name ?? 'root';
+    trace(`apply ctx scope=${scopeInfo}`);
+  } catch { /* ignore */ }
   const log = ctx.logger(TAG);
   const card = createCardSource();
   ctx.plugin(GapFeedService);
@@ -178,6 +182,7 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
   // scope.get()/watch() 把设置页改动即时灌进 live；裸 cordis 部署无 settings 服务则沿用入参。
   const live: GapFeedConfig = { ...config };
   ctx.inject(['settings'], (sctx) => {
+    trace('settings service available');
     installSettings((sctx as unknown as { settings: SettingsHost }).settings, {
       config,
       store,
