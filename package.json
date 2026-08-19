@@ -1,6 +1,6 @@
 {
   "name": "dsh-gap-feed",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "dsh plugin: during long agent thinking, posts a hot-news or reminder message directly into the conversation stream.",
   "license": "MIT",
   "type": "module",
@@ -57,5 +57,13 @@
     "typescript": "^5.9.3",
     "vite": "^7.3.6",
     "vitest": "^4.1.10"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/faukwaa/dsh-gap-feed.git"
+  },
+  "homepage": "https://github.com/faukwaa/dsh-gap-feed",
+  "bugs": {
+    "url": "https://github.com/faukwaa/dsh-gap-feed/issues"
   }
 }
