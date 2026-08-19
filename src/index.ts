@@ -263,11 +263,17 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
     recentInjections = [now, ...recentInjections].filter((t) => t >= now - HOUR_MS);
     seenKeys.push(contentKey(item));
     log.info('[%s] inject %s', TAG, contentKey(item));
-    // 对话流打出来：以 assistant 消息追加进会话流（surface append，UI 自动渲染）
+    // 对话流打出来：以 assistant 消息追加进会话流（surface append，UI 自动渲染）。
+    // 文本用 markdown 引用块排版成卡片（dsh 消息渲染器基于 mdast，blockquote 带边框背景）。
     const agent = runningAgent();
     if (agent) {
-      const link = cardView.url ? `\n🔗 ${cardView.url}` : '';
-      appendToStream(agent, `📌 [gap-feed] ${cardView.title}\n${cardView.sub}${link}`);
+      const md = [
+        '> 📌 **热点速递**',
+        `> ${cardView.title}`,
+        cardView.sub ? `> ${cardView.sub}` : '',
+        cardView.url ? `> [查看详情](${cardView.url})` : '',
+      ].filter((l) => l !== '').join('\n');
+      appendToStream(agent, md);
     }
   };
 
