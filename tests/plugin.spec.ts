@@ -32,6 +32,7 @@ function makeContext() {
   const listeners: Listener[] = [];
   const registers: RegisterRecord[] = [];
   const tools: ToolRecord[] = [];
+  const webRoutes: { kind: string; path: string; handler: (req: unknown, res: unknown) => void }[] = [];
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const settings = makeFakeSettings();
   const slots = {
@@ -56,6 +57,12 @@ function makeContext() {
     },
     agents: {
       list: () => (agents.running ? [{ status: 'running', session: agents.session }] : []),
+    },
+    webServer: {
+      register(route: { kind: string; path: string; handler: (req: unknown, res: unknown) => void }) {
+        webRoutes.push(route);
+        return () => {};
+      },
     },
   };
   const base = {
@@ -82,7 +89,7 @@ function makeContext() {
     logger: () => logger,
   } as unknown as Record<string, unknown>;
   const ctx = { ...base, ...services } as unknown as Context;
-  return { ctx, listeners, registers, tools, logger, settings, agents };
+  return { ctx, listeners, registers, tools, webRoutes, logger, settings, agents };
 }
 
 function listenerOf(listeners: Listener[], name: string) {
@@ -224,9 +231,32 @@ describe('apply 接线契约', () => {
     apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
     const tool = toolOf(tools, 'gap_feed_reminder_add');
     expect((await tool.execute({})).message).toMatch(/不能为空/);
-    expect((await tool.execute({ text: 'x', dueAt: 'bad' })).message).toMatch(/unix 毫秒/);
-    expect((await tool.execute({ text: 'x', dueAt: Number.NaN })).message).toMatch(/unix 毫秒/);
+    expect((await tool.execute({ text: 'x', dueAt: 'bad' })).message).toMatch(/无法解析/);
+    expect((await tool.execute({ text: 'x', dueAt: Number.NaN })).message).toMatch(/无法解析/);
     expect(store.list()).toEqual([]);
+  });
+
+  it('工具 dueAt 支持 ISO 字符串解析', async () => {
+    const { ctx, tools } = makeContext();
+    const store = emptyStore();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    const tool = toolOf(tools, 'gap_feed_reminder_add');
+    const result = await tool.execute({ text: '开会', dueAt: '2026-08-19T13:55:00' });
+    expect(result.message).toContain('已记录');
+    expect(store.list()).toHaveLength(1);
+    expect(store.list()[0].dueAt).toBe(new Date('2026-08-19T13:55:00').getTime());
+  });
+
+  it('相同文案提醒去重，不重复新增', async () => {
+    const { ctx, tools } = makeContext();
+    const store = emptyStore();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    const tool = toolOf(tools, 'gap_feed_reminder_add');
+    await tool.execute({ text: '开会', dueAt: BASE + 1000 });
+    const second = await tool.execute({ text: '开会', dueAt: BASE + 2000 });
+    expect(second.message).toMatch(/未重复添加/);
+    expect(store.list()).toHaveLength(1);
+    expect(store.list()[0].dueAt).toBe(BASE + 2000);
   });
 
   it('到点提醒优先于新闻注入', async () => {
@@ -312,5 +342,78 @@ describe('apply 设置页接线（Task 13：配置改动即时生效）', () => 
 
     expect(settings.value.reminders).toHaveLength(1);
     expect(settings.value.reminders![0]).toMatchObject({ text: '18:00 开会', dueAt: BASE + 1000 });
+  });
+});
+
+describe('apply 自定义路由接线（/api/gap-feed/get,set）', () => {
+  function fakeRes() {
+    const out: { status: number; body: string } = { status: 0, body: '' };
+    return {
+      writeHead: (c: number) => { out.status = c; },
+      end: (s: string) => { out.body = s; },
+      out,
+    };
+  }
+  function fakeReq(method: string, body?: unknown) {
+    const handlers: Record<string, (d?: unknown) => void> = {};
+    return {
+      method,
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (ev: string, cb: (d?: unknown) => void) => { handlers[ev] = cb; },
+      feed: () => {
+        if (body !== undefined) handlers.data?.(Buffer.from(JSON.stringify(body)));
+        handlers.end?.();
+      },
+    };
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  it('注册 get/set 两条路由，get 返回配置与提醒', () => {
+    const { ctx, webRoutes } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    const get = webRoutes.find((r) => r.path === '/api/gap-feed/get');
+    expect(get).toBeTruthy();
+
+    const res = fakeRes();
+    (get!.handler as (req: unknown, res: unknown) => void)(fakeReq('GET'), res);
+    const got = JSON.parse(res.out.body);
+    expect(got.config.enabled).toBe(true);
+    expect(got.config.minThinkSeconds).toBe(20);
+    expect(got.reminders).toEqual([]);
+  });
+
+  it('set 更新配置（关总开关）与提醒（新增一条）', async () => {
+    const { ctx, webRoutes } = makeContext();
+    const store = emptyStore();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    const set = webRoutes.find((r) => r.path === '/api/gap-feed/set');
+    expect(set).toBeTruthy();
+
+    const res = fakeRes();
+    const req = fakeReq('POST', {
+      config: { enabled: false, minThinkSeconds: 20, cooldownMinutes: 15, maxPerHour: 4, blacklist: [] },
+      reminders: [{ text: '开会', dueAt: BASE + 1000, done: false, enabled: true }],
+    });
+    (set!.handler as (req: unknown, res: unknown) => void)(req, res);
+    req.feed();
+    await flush();
+
+    const got = JSON.parse(res.out.body);
+    expect(got.config.enabled).toBe(false);
+    expect(got.reminders).toHaveLength(1);
+    expect(got.reminders[0].text).toBe('开会');
+    expect(store.list()).toHaveLength(1);
+  });
+
+  it('set 非 loopback 拒绝（403）', async () => {
+    const { ctx, webRoutes } = makeContext();
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    const set = webRoutes.find((r) => r.path === '/api/gap-feed/set')!;
+
+    const res = fakeRes();
+    const req = fakeReq('POST', {});
+    req.socket.remoteAddress = '192.168.1.5';
+    (set.handler as (req: unknown, res: unknown) => void)(req, res);
+    expect(res.out.status).toBe(403);
   });
 });

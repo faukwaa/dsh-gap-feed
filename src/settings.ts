@@ -110,10 +110,11 @@ function syncReminders(scope: SettingsScope<GapFeedSettings>, store: ReminderSto
  */
 export function installSettings(
   host: SettingsHost,
-  opts: { config: GapFeedConfig; store: ReminderStore; onConfig: (cfg: GapFeedConfig) => void },
+  opts: { config: GapFeedConfig; store: ReminderStore; onConfig: (cfg: GapFeedConfig) => void; onScope?: (scope: SettingsScope<GapFeedSettings>) => void },
 ): () => void {
   try {
     const scope = host.register<GapFeedSettings>(GAP_FEED_NS, ConfigSchema, { applies: 'live' });
+    opts.onScope?.(scope);
     appendFileSync('/tmp/gap-feed-events.log', `${Date.now()} settings register ok\n`);
     try {
       const desc = (host as unknown as { describe?: () => { ns: string }[] }).describe?.() ?? [];

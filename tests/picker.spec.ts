@@ -22,11 +22,11 @@ describe('selectContent', () => {
     expect(result).toEqual({ type: 'reminder', reminder: due });
   });
 
-  it('未到点提醒优先于新闻', () => {
+  it('未到点提醒不打扰，回退新闻', () => {
     const upcoming = reminder({ id: 'upcoming', dueAt: now + 1000 });
     const n = news({ id: 'n' });
     const result = selectContent({ reminders: [upcoming], news: [n], now, seenKeys: [], config: DEFAULT_CONFIG });
-    expect(result).toEqual({ type: 'reminder', reminder: upcoming });
+    expect(result).toEqual({ type: 'news', news: n });
   });
 
   it('无提醒时选新闻', () => {
