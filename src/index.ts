@@ -270,7 +270,7 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
       const md = [
         '> 📌 **热点速递**',
         `> ${cardView.title}`,
-        cardView.sub ? `> ${cardView.sub}` : '',
+        cardView.sub ? `> 🔥 ${cardView.sub}` : '',
         cardView.url ? `> [查看详情](${cardView.url})` : '',
       ].filter((l) => l !== '').join('\n');
       appendToStream(agent, md);
