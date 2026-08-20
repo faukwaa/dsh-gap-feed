@@ -6,8 +6,8 @@ import type { NewsItem } from '../src/types';
 
 const board = {
   data: [
-    { Title: '第一条新闻', HotValue: 1000000, Url: 'https://example.com/1' },
-    { Title: '第二条新闻', HotValue: 500000, Url: 'https://example.com/2' },
+    { Title: '第一条新闻', HotValue: 1000000, Url: 'https://www.toutiao.com/trending/7675958432151601190/?category_name=topic_innerflow&log_pb=ignored' },
+    { Title: '第二条新闻', HotValue: 500000, Url: 'https://www.toutiao.com/article/7675735917080707638' },
     { Title: '   ', HotValue: 1, Url: 'https://example.com/blank' },
   ],
 };
@@ -28,9 +28,19 @@ describe('ToutiaoSource', () => {
     fetchMock.mockResolvedValueOnce({ ok: true, json: async () => board });
     const source = new ToutiaoSource();
     await expect(source.fetch()).resolves.toEqual([
-      { id: 'https://example.com/1', title: '第一条新闻', hot: '1000000', url: 'https://example.com/1', source: 'toutiao' },
-      { id: 'https://example.com/2', title: '第二条新闻', hot: '500000', url: 'https://example.com/2', source: 'toutiao' },
+      { id: '7675958432151601190', title: '第一条新闻', hot: '1000000', url: board.data[0].Url, source: 'toutiao' },
+      { id: '7675735917080707638', title: '第二条新闻', hot: '500000', url: board.data[1].Url, source: 'toutiao' },
     ]);
+  });
+
+  it('id 从 Url 提取稳定 topic/article id（同一热点带变参 Url 也去重）', async () => {
+    // 模拟头条 Url 带每次变化的 hot_board_impr_id：两条 Url 前缀相同、参数不同，id 必须一致
+    const url1 = 'https://www.toutiao.com/trending/111/?log_pb=%7B%22hot_board_impr_id%22%3A%22AAA%22%7D';
+    const url2 = 'https://www.toutiao.com/trending/111/?log_pb=%7B%22hot_board_impr_id%22%3A%22BBB%22%7D';
+    fetchMock.mockResolvedValueOnce({ ok: true, json: async () => ({ data: [{ Title: '同一热点', Url: url1 }, { Title: '同一热点', Url: url2 }] }) });
+    const items = await new ToutiaoSource().fetch();
+    expect(items[0].id).toBe('111');
+    expect(items[1].id).toBe('111');
   });
 
   it('fetch 失败返回 [] 不抛错', async () => {

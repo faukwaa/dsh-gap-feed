@@ -15,6 +15,7 @@ import { createReminderStore } from './reminders.js';
 import type { ReminderStore } from './reminders.js';
 import { installSettings, normalizeConfig } from './settings.js';
 import type { GapFeedSettings, SettingsHost, SettingsScope } from './settings.js';
+import { createSeenStore, SeenStore } from './seen.js';
 import { DEFAULT_CONFIG } from './types.js';
 import type { ContentItem, GapFeedConfig, NewsItem, Reminder } from './types.js';
 
@@ -196,7 +197,7 @@ declare module '@deepseek-ai/cordis' {
  *  按 ctx 去重——同一上下文只初始化一次，不同 ctx（测试/多 fiber）各自生效 */
 const appliedCtxs = new WeakSet<Context>();
 
-export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, source: Source = new CachedSource(new MultiSource([new ToutiaoSource(), new GitHubSource(), new BiliBiliSource()])), store: ReminderStore = createReminderStore()): void {
+export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, source: Source = new CachedSource(new MultiSource([new ToutiaoSource(), new GitHubSource(), new BiliBiliSource()])), store: ReminderStore = createReminderStore(), seen: SeenStore = createSeenStore()): void {
   if (appliedCtxs.has(ctx)) return;
   appliedCtxs.add(ctx);
   try {
@@ -282,7 +283,6 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
   let timer: ReturnType<typeof setTimeout> | null = null;
   let lastInjectedAt: number | null = null;
   let recentInjections: number[] = [];
-  const seenKeys: string[] = [];
   /** 当前 running 的 agent（从 agents 注册表查），用于往它的 session 追加对话流消息 */
   let agentsRegistry: AgentRegistry | null = null;
   ctx.inject(['agents'], (actx) => {
@@ -352,7 +352,7 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
     }
     trace(`inject fetch got ${news.length} news`);
     if (thinkStartAt !== startedAt) return; // 取内容期间已 idle，放弃本次
-    const item = selectContent({ reminders: store.list(), news: filterNews(news, live), now, seenKeys, config: live });
+    const item = selectContent({ reminders: store.list(), news: filterNews(news, live), now, seenKeys: seen.list(), config: live });
     if (!item) return;
     trace(`inject item ${item.type}`);
     const cardView = cardOf(item);
@@ -360,7 +360,7 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
     gapFeedSvc?.setCard(cardView);
     lastInjectedAt = now;
     recentInjections = [now, ...recentInjections].filter((t) => t >= now - HOUR_MS);
-    seenKeys.push(contentKey(item));
+    seen.add(contentKey(item));
     log.info('[%s] inject %s', TAG, contentKey(item));
     // 对话流打出来：以 assistant 消息追加进会话流（surface append，UI 自动渲染）。
     // 文本用 markdown 引用块排版成卡片（dsh 消息渲染器基于 mdast，blockquote 带边框背景）。

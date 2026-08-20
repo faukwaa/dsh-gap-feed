@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from '@deepseek-ai/cordis';
 import { apply } from '../src/index';
 import { ReminderStore } from '../src/reminders';
+import { SeenStore } from '../src/seen';
 import { DEFAULT_CONFIG } from '../src/types';
 import type { NewsItem } from '../src/types';
 import type { Source } from '../src/news';
@@ -111,6 +112,11 @@ function emptyStore(): ReminderStore {
   return new ReminderStore();
 }
 
+/** 纯内存去重仓库：契约测试不碰文件系统 */
+function memorySeen(): SeenStore {
+  return new SeenStore();
+}
+
 function toolOf(tools: ToolRecord[], name: string): ToolRecord {
   const found = tools.find((t) => t.name === name);
   if (!found) throw new Error(`未注册工具 ${name}`);
@@ -136,7 +142,7 @@ describe('apply 接线契约', () => {
 
   it('启动即注册 shell.overlay 条目（list slot、唯一 id）', () => {
     const { ctx, registers } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore(), memorySeen());
     expect(registers).toHaveLength(1);
     expect(registers[0].options.name).toBe('shell.overlay');
     expect(registers[0].options.id).toBe('gap-feed-card');
@@ -145,7 +151,7 @@ describe('apply 接线契约', () => {
   it('running 后达到 minThinkSeconds 触发注入', async () => {
     const { ctx, agents, listeners, registers } = makeContext();
     const news = newsItem();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore(), memorySeen());
 
     agents.running = true;
     await vi.advanceTimersByTimeAsync(3_000);
@@ -157,7 +163,7 @@ describe('apply 接线契约', () => {
   it('idle 取消定时器，不注入', async () => {
     const { ctx, agents, listeners, registers } = makeContext();
     const source = fakeSource([newsItem()]);
-    apply(ctx, DEFAULT_CONFIG, source, emptyStore());
+    apply(ctx, DEFAULT_CONFIG, source, emptyStore(), memorySeen());
 
     agents.running = true;
     await vi.advanceTimersByTimeAsync(3_000);
@@ -171,7 +177,7 @@ describe('apply 接线契约', () => {
   it('cooldown 内二次 running 不重复注入', async () => {
     const { ctx, agents, listeners, registers } = makeContext();
     const source = fakeSource([newsItem()]);
-    apply(ctx, DEFAULT_CONFIG, source, emptyStore());
+    apply(ctx, DEFAULT_CONFIG, source, emptyStore(), memorySeen());
 
     agents.running = true;
     await vi.advanceTimersByTimeAsync(3_000);
@@ -188,7 +194,7 @@ describe('apply 接线契约', () => {
 
   it('agent/request 透传 next() 且透传返回值', async () => {
     const { ctx, listeners } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore(), memorySeen());
 
     const onRequest = listenerOf(listeners, 'agent/request');
     const seed = { provider: 'x' };
@@ -199,7 +205,7 @@ describe('apply 接线契约', () => {
 
   it('agent/request 下游抛错原样上抛', async () => {
     const { ctx, listeners } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore(), memorySeen());
 
     const onRequest = listenerOf(listeners, 'agent/request');
     const boom = new Error('downstream');
@@ -211,14 +217,14 @@ describe('apply 接线契约', () => {
 
   it('注册 gap_feed_reminder_add 工具', () => {
     const { ctx, tools } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore(), memorySeen());
     expect(tools.map((t) => t.name)).toContain('gap_feed_reminder_add');
   });
 
   it('工具回调写入 reminders 列表', async () => {
     const { ctx, tools } = makeContext();
     const store = emptyStore();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store, memorySeen());
     const result = await toolOf(tools, 'gap_feed_reminder_add').execute({ text: '18:00 开会', dueAt: BASE + 1000 });
     expect(store.list()).toHaveLength(1);
     expect(store.list()[0]).toMatchObject({ text: '18:00 开会', dueAt: BASE + 1000, done: false, enabled: true });
@@ -228,7 +234,7 @@ describe('apply 接线契约', () => {
   it('工具坏输入返回错误字符串、不崩溃、不写入', async () => {
     const { ctx, tools } = makeContext();
     const store = emptyStore();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store, memorySeen());
     const tool = toolOf(tools, 'gap_feed_reminder_add');
     expect((await tool.execute({})).message).toMatch(/不能为空/);
     expect((await tool.execute({ text: 'x', dueAt: 'bad' })).message).toMatch(/无法解析/);
@@ -239,7 +245,7 @@ describe('apply 接线契约', () => {
   it('工具 dueAt 支持 ISO 字符串解析', async () => {
     const { ctx, tools } = makeContext();
     const store = emptyStore();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store, memorySeen());
     const tool = toolOf(tools, 'gap_feed_reminder_add');
     const result = await tool.execute({ text: '开会', dueAt: '2026-08-19T13:55:00' });
     expect(result.message).toContain('已记录');
@@ -250,7 +256,7 @@ describe('apply 接线契约', () => {
   it('相同文案提醒去重，不重复新增', async () => {
     const { ctx, tools } = makeContext();
     const store = emptyStore();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store, memorySeen());
     const tool = toolOf(tools, 'gap_feed_reminder_add');
     await tool.execute({ text: '开会', dueAt: BASE + 1000 });
     const second = await tool.execute({ text: '开会', dueAt: BASE + 2000 });
@@ -263,7 +269,7 @@ describe('apply 接线契约', () => {
     const { ctx, agents, listeners, registers } = makeContext();
     const store = emptyStore();
     store.add('到点提醒', BASE - 1000);
-    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), store, memorySeen());
 
     agents.running = true;
     await vi.advanceTimersByTimeAsync(3_000);
@@ -286,7 +292,7 @@ describe('apply 设置页接线（Task 13：配置改动即时生效）', () => 
   it('设置页加黑名单词后，命中新闻不再注入', async () => {
     const { ctx, agents, listeners, registers, settings } = makeContext();
     const news = newsItem({ title: '股市大涨' });
-    apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([news]), emptyStore(), memorySeen());
 
     settings.set({ blacklist: ['股市'] });
 
@@ -299,7 +305,7 @@ describe('apply 设置页接线（Task 13：配置改动即时生效）', () => 
 
   it('设置页关总开关后不再注入', async () => {
     const { ctx, agents, listeners, registers, settings } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore(), memorySeen());
 
     settings.set({ enabled: false });
 
@@ -313,7 +319,7 @@ describe('apply 设置页接线（Task 13：配置改动即时生效）', () => 
   it('设置页改小 cooldown 后，原冷却期内可再次注入', async () => {
     const { ctx, agents, listeners, registers, settings } = makeContext();
     const source = fakeSource([newsItem({ id: 'n1' }), newsItem({ id: 'n2', title: '第二条' })]);
-    apply(ctx, DEFAULT_CONFIG, source, emptyStore());
+    apply(ctx, DEFAULT_CONFIG, source, emptyStore(), memorySeen());
 
     agents.running = true;
     await vi.advanceTimersByTimeAsync(3_000);
@@ -336,12 +342,45 @@ describe('apply 设置页接线（Task 13：配置改动即时生效）', () => 
   it('对话建提醒与设置页共享同一 store（工具写入后设置值同步）', () => {
     const { ctx, tools, settings } = makeContext();
     const store = emptyStore();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store, memorySeen());
 
     toolOf(tools, 'gap_feed_reminder_add').execute({ text: '18:00 开会', dueAt: BASE + 1000 });
 
     expect(settings.value.reminders).toHaveLength(1);
     expect(settings.value.reminders![0]).toMatchObject({ text: '18:00 开会', dueAt: BASE + 1000 });
+  });
+});
+
+describe('apply 去重持久化（seen）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(BASE);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('推过的热点不重复推（seen 跨 apply 共享，模拟重启/新会话）', async () => {
+    const seen = memorySeen();
+
+    // 第一次注入：热点 A
+    const first = makeContext();
+    apply(first.ctx, DEFAULT_CONFIG, fakeSource([newsItem({ id: 'hot-1', title: '热点A' })]), emptyStore(), seen);
+    first.agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(snapshotOf(first.registers)).toEqual({ type: 'news', news: newsItem({ id: 'hot-1', title: '热点A' }) });
+    expect(seen.has('hot-1')).toBe(true);
+
+    // 模拟重启：新 ctx、同一 seen，热点 A 还在榜上 → 应选 B 而不是重复 A
+    const second = makeContext();
+    const items = [newsItem({ id: 'hot-1', title: '热点A' }), newsItem({ id: 'hot-2', title: '热点B' })];
+    apply(second.ctx, DEFAULT_CONFIG, fakeSource(items), emptyStore(), seen);
+    second.agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(snapshotOf(second.registers)).toEqual({ type: 'news', news: newsItem({ id: 'hot-2', title: '热点B' }) });
   });
 });
 
@@ -370,7 +409,7 @@ describe('apply 自定义路由接线（/api/gap-feed/get,set）', () => {
 
   it('注册 get/set 两条路由，get 返回配置与提醒', () => {
     const { ctx, webRoutes } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore(), memorySeen());
     const get = webRoutes.find((r) => r.path === '/api/gap-feed/get');
     expect(get).toBeTruthy();
 
@@ -385,7 +424,7 @@ describe('apply 自定义路由接线（/api/gap-feed/get,set）', () => {
   it('set 更新配置（关总开关）与提醒（新增一条）', async () => {
     const { ctx, webRoutes } = makeContext();
     const store = emptyStore();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store);
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), store, memorySeen());
     const set = webRoutes.find((r) => r.path === '/api/gap-feed/set');
     expect(set).toBeTruthy();
 
@@ -407,7 +446,7 @@ describe('apply 自定义路由接线（/api/gap-feed/get,set）', () => {
 
   it('set 非 loopback 拒绝（403）', async () => {
     const { ctx, webRoutes } = makeContext();
-    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore());
+    apply(ctx, DEFAULT_CONFIG, fakeSource([]), emptyStore(), memorySeen());
     const set = webRoutes.find((r) => r.path === '/api/gap-feed/set')!;
 
     const res = fakeRes();

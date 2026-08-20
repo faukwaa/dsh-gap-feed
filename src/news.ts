@@ -16,15 +16,24 @@ interface BoardItem {
   Url?: string;
 }
 
+/** 从 Url 提取稳定 id：trending/<topic_id> 或 article/<id>。
+ *  ⚠️ 不能直接用完整 Url——带 hot_board_impr_id 每次请求都变（实机验证），
+ *  用作去重键会让同一热点每次刷新都当新的（推过的热点重复推）。 */
+function stableId(url: string, title: string): string {
+  const m = url.match(/(?:trending|article)\/(\d+)/);
+  return m ? m[1] : title;
+}
+
 /** 头条热榜原始条目 → NewsItem；标题为空返回 null */
 function toNewsItem(raw: BoardItem): NewsItem | null {
   const title = raw.Title?.trim();
   if (!title) return null;
+  const url = raw.Url ?? '';
   return {
-    id: raw.Url ?? title,
+    id: stableId(url, title),
     title,
     hot: String(raw.HotValue ?? ''),
-    url: raw.Url ?? '',
+    url,
     source: 'toutiao',
   };
 }
