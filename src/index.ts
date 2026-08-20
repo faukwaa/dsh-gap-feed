@@ -298,6 +298,22 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
     }
   };
 
+  /** 会话流里是否有未配对的 tool-call（assistant 已发 tool_calls、工具结果未落盘）。
+   *  此时不能注入 assistant 消息——会插在 tool_calls 与 tool result 之间，
+   *  触发 DeepSeek「assistant with tool_calls must be followed by tool messages」。 */
+  function hasPendingToolCalls(events: readonly unknown[] | null | undefined): boolean {
+    if (!events || events.length === 0) return false;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const e = events[i] as { type?: string; data?: { message?: { content?: { type?: string }[] } } };
+      if (e.type === 'tool/result') return false;
+      if (e.type === 'assistant/message') {
+        const blocks = e.data?.message?.content ?? [];
+        return blocks.some((b) => b.type === 'tool-call');
+      }
+    }
+    return false;
+  }
+
   /** 对话流打出来：往 agent 的 session 追加一条 assistant 消息（surface append，ui 自动渲染）
    *  持久化校验要求 message.source 是完整 model source（kind/provider/model），
    *  从该 session 最近一条真实 assistant 消息继承（伪造会被 SessionPersistence 拒绝）。 */
@@ -351,6 +367,13 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
     const thinkSeconds = (now - startedAt) / 1000;
     trace(`inject check think=${Math.round(thinkSeconds)}s`);
     if (!shouldInject({ now, thinkSeconds, lastInjectedAt, recentInjections, config: live })) return;
+    const agent = runningAgent();
+    if (agent && agent.session && hasPendingToolCalls(agent.session.events)) {
+      trace('pending tool-calls, defer 30s');
+      clearTimer();
+      timer = setTimeout(() => void injectContent(), 30_000);
+      return;
+    }
     let news: NewsItem[] = [];
     try {
       news = await source.fetch();
@@ -371,7 +394,6 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
     log.info('[%s] inject %s', TAG, contentKey(item));
     // 对话流打出来：以 assistant 消息追加进会话流（surface append，UI 自动渲染）。
     // 文本用 markdown 引用块排版成卡片（dsh 消息渲染器基于 mdast，blockquote 带边框背景）。
-    const agent = runningAgent();
     if (agent) {
       const md = [
         '> 📌 **热点速递**',

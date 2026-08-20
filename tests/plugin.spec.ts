@@ -412,6 +412,45 @@ describe('注入消息 reasoning block（DeepSeek thinking 校验）', () => {
     expect(blocks.some((b) => b.type === 'reasoning')).toBe(true);
     expect(blocks.some((b) => b.type === 'text')).toBe(true);
   });
+
+  it('有未配对 tool-call 时不注入（避免插进 tool_calls/tool result 之间）', async () => {
+    const { ctx, agents, registers } = makeContext();
+    const append = vi.fn();
+    agents.session = {
+      append,
+      events: [
+        { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'tool-call', toolCallId: 't1' }] } } },
+      ],
+    };
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore(), memorySeen());
+
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toBeNull();
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  it('tool-call 已有配对 tool/result 时正常注入', async () => {
+    const { ctx, agents, registers } = makeContext();
+    const append = vi.fn();
+    agents.session = {
+      append,
+      events: [
+        { type: 'assistant/message', seq: 1, data: { message: { content: [{ type: 'tool-call', toolCallId: 't1' }] } } },
+        { type: 'tool/result', seq: 2, data: { message: { content: [{ type: 'tool-result', toolCallId: 't1' }] } } },
+      ],
+    };
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore(), memorySeen());
+
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem() });
+    expect(append).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('apply 自定义路由接线（/api/gap-feed/get,set）', () => {
