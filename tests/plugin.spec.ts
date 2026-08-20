@@ -384,6 +384,36 @@ describe('apply 去重持久化（seen）', () => {
   });
 });
 
+describe('注入消息 reasoning block（DeepSeek thinking 校验）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(BASE);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('注入的 assistant 消息带 reasoning block（缺它 DeepSeek 报 thinking 校验错）', async () => {
+    const { ctx, agents, registers } = makeContext();
+    const append = vi.fn();
+    agents.session = { append, events: [] };
+    apply(ctx, DEFAULT_CONFIG, fakeSource([newsItem()]), emptyStore(), memorySeen());
+
+    agents.running = true;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(snapshotOf(registers)).toEqual({ type: 'news', news: newsItem() });
+    expect(append).toHaveBeenCalledTimes(1);
+    const [type, data] = append.mock.calls[0] as [string, { message: { content: { type: string }[] } }];
+    expect(type).toBe('assistant/message');
+    const blocks = data.message.content;
+    expect(blocks.some((b) => b.type === 'reasoning')).toBe(true);
+    expect(blocks.some((b) => b.type === 'text')).toBe(true);
+  });
+});
+
 describe('apply 自定义路由接线（/api/gap-feed/get,set）', () => {
   function fakeRes() {
     const out: { status: number; body: string } = { status: 0, body: '' };

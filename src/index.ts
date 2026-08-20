@@ -319,7 +319,14 @@ export function apply(ctx: Context, config: GapFeedConfig = DEFAULT_CONFIG, sour
         message: {
           id: 'gap-feed-' + Date.now(),
           role: 'assistant',
-          content: [{ type: 'text', text }],
+          // ⚠️ 必须带 reasoning block：dsh-llm-deepseek 适配器只对含 reasoning
+          // block 的 assistant 消息生成 reasoning_content（reasoning.length>0 才带），
+          // 缺了它下一轮请求报 DeepSeek「reasoning_content must be passed back」
+          // （thinking 模式要求每条 assistant 消息都有推理内容回传）。
+          content: [
+            { type: 'reasoning', text: '（热点速递注入）' },
+            { type: 'text', text },
+          ],
           source,
         },
       } as never, { surfaceOp: 'append', sourceEventSeqs: [] } as never);
